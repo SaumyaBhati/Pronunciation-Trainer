@@ -1,0 +1,8 @@
+streamlit>=1.40
+librosa
+gTTS
+numpy
+requests
+beautifulsoup4
+torch
+transformers
