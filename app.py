@@ -5,24 +5,15 @@ import requests
 import streamlit as st
 from bs4 import BeautifulSoup
 from gtts import gTTS
-
-from content import INDIC_PHONETICS
-from extras import (ASPIRATION, ED_RULES, HINTS, PAIRS, STRESS, WEAK,
-                    CLUSTER_GROUPS, RETROFLEX_NOTES, VOWEL_GLIDES)
-from scoring import HIGH, LOW, score_attempt
 from pathlib import Path
 
-# Load external stylesheet
-def load_css():
-    css_path = Path(__file__).parent / "style.css"
-    with open(css_path, encoding="utf-8") as f:
-        st.markdown(
-            f"<style>{f.read()}</style>",
-            unsafe_allow_html=True
-        )
+from content import INDIC_PHONETICS
+from extras import (ASPIRATION, ED_RULES, HINTS, PAIRS, STRESS, WEAK, CLUSTER_GROUPS, RETROFLEX_NOTES, VOWEL_GLIDES)
+from scoring import HIGH, LOW, score_attempt
+from phoneme_scoring import recognize_phonemes, compare_phonemes
+from phoneme_chart import render_chart
 
 st.set_page_config(page_title="English Pronunciation Trainer", page_icon="📖", layout="wide")
-load_css()
 
 # Google Translate endpoints: "co.uk" gives a British voice, "us" an American one.
 # (".com" is localised by Google, which can return an Indian voice from India.)
@@ -91,6 +82,16 @@ for category_key, category in INDIC_PHONETICS.items():
     for word, details in category["words"].items():
         SUGGESTIONS.append({"word": word, "category": category["title"], "category_key": category_key, **details})
 
+def find_expected_ipa(text):
+    target = text.strip().casefold()
+
+    for category in INDIC_PHONETICS.values():
+        for word, details in category["words"].items():
+            if word.casefold() == target:
+                return details["ipa"]
+
+    return None
+
 st.session_state.setdefault("history", [])
 st.session_state.setdefault("page", "Practice")
 st.session_state.setdefault("accent", "British English")
@@ -98,7 +99,7 @@ st.session_state.setdefault("accent", "British English")
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
     st.markdown("### Contents")
-    st.radio("Go to", ["Practice", "Learn"], key="page", label_visibility="collapsed")
+    st.radio("Go to", ["Practice", "Learn", "Phoneme Chart"], key="page", label_visibility="collapsed")
     st.markdown("### Reference voice")
     st.radio("Accent", list(TLD), key="accent", label_visibility="collapsed")
     st.caption("British: Google UK voice. American: Google US voice. Transcriptions are British (CUBE / SSB).")
@@ -172,25 +173,85 @@ if st.session_state["page"] == "Practice":
         elif st.button("Compare my recording", type="primary"):
             with st.spinner("Loading the acoustic model and comparing the recordings… (the first run can take a while)"):
                 try:
-                    result = score_attempt(io.BytesIO(recording.getvalue()),
-                                           io.BytesIO(st.session_state["last_reference"]), float(low), float(high))
+                    expected_ipa = find_expected_ipa(text)
+
+                    if expected_ipa:
+                        detected = recognize_phonemes(
+                            io.BytesIO(recording.getvalue())
+                        )
+
+                        result = {
+                            "ok": True,
+                            "expected_ipa": expected_ipa,
+                            "detected_phonemes": detected,
+                            "comparison": compare_phonemes(
+                                expected_ipa,
+                                detected
+                            )
+                        }
+                    else:
+                        result = score_attempt(
+                            io.BytesIO(recording.getvalue()),
+                            io.BytesIO(st.session_state["last_reference"]),
+                            float(low),
+                            float(high)
+                        )
                 except Exception as exc:
                     result = {"ok": False, "message": str(exc)}
             if not result.get("ok"):
                 st.error(result.get("message", "The comparison could not be completed."))
             else:
-                score = result["score"]
-                st.metric("Acoustic similarity estimate", f"{score}/100")
-                st.caption(f"DTW distance: {result['distance']:.4f} · Recording: {result['duration']:.1f} s · Peak level: {result['peak']:.3f}")
-                if score >= 75:
-                    st.success("This recording is acoustically close to the reference. Keep practising.")
-                elif score >= 50:
-                    st.info("There is some similarity. Listen again and try another recording.")
-                else:
-                    st.warning("The recording differs from the reference. Listen once more and repeat the text.")
-                st.caption("This score compares Wav2Vec2 acoustic representations using Dynamic Time Warping. It is experimental, "
-                           "not a validated pronunciation grade, and does not identify individual phoneme errors.")
-                st.session_state.history.append({"text": text, "score": score})
+                if "score" in result:
+                    score = result["score"]
+                    st.metric("Acoustic similarity estimate", f"{score}/100")
+                if result.get("comparison"):
+                    st.subheader("Phoneme assessment")
+
+                    st.write("Expected:", result["expected_ipa"])
+                    st.write(
+                        "Detected:",
+                        " ".join(result["detected_phonemes"])
+                    )
+
+                    for item in result["comparison"]:
+                        expected = item["expected"]
+                        detected = item["detected"]
+                        status = item["status"]
+
+                        if status == "correct":
+                            st.success(f"{expected} — Correct")
+                        elif status == "substitution":
+                            st.error(f"{expected} → {detected} — Sound substitution")
+                        elif status == "omission":
+                            st.warning(f"{expected} — Sound possibly omitted")
+                        elif status == "insertion":
+                            st.warning(f"{detected} — Additional sound detected")
+                if "distance" in result:
+                    st.caption(
+                        f"DTW distance: {result['distance']:.4f} · "
+                        f"Recording: {result['duration']:.1f} s · "
+                        f"Peak level: {result['peak']:.3f}"
+                    )
+                if "score" in result:
+                    if score >= 75:
+                        st.success("This recording is acoustically close to the reference. Keep practising.")
+                    elif score >= 50:
+                        st.info("There is some similarity. Listen again and try another recording.")
+                    else:
+                        st.warning("The recording differs from the reference. Listen once more and repeat the text.")
+                if result.get("comparison"):
+                    st.caption(
+                        "Phoneme recognition is experimental. "
+                        "Detected substitutions and omissions are estimates, "
+                        "not a validated pronunciation grade."
+                    )
+                elif "score" in result:
+                    st.caption(
+                        "This score compares Wav2Vec2 acoustic representations "
+                        "using Dynamic Time Warping. It is experimental."
+                    )
+                if "score" in result:
+                    st.session_state.history.append({"text": text, "score": score})
 
     st.divider()
     st.subheader("Choose a sound to focus on")
@@ -210,7 +271,7 @@ if st.session_state["page"] == "Practice":
                 st.write(f"{item['text']} — {item['score']}/100")
 
 # ================================================================== LEARN
-else:
+elif st.session_state["page"] == "Learn":
     st.header("Learn the sounds")
     st.write("Eight short lessons on pronunciation features that often need extra practice for Indic learners.")
     if accent == "American English":
@@ -353,6 +414,9 @@ else:
             st.markdown(f"**{sound}**")
             st.write(tip)
             example_row(words, f"hint_{sound.replace('/', '').replace(' ', '')}")
+            
+else:
+    render_chart(make_reference_audio, accent)
 
 st.divider()
 st.caption("English Pronunciation Trainer · Reference audio by Google Translate TTS · British transcriptions from CUBE where available")
